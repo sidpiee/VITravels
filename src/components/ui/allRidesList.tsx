@@ -32,6 +32,8 @@ import { cn } from "@/lib/utils";
 import type { ride } from "@/types/ride";
 import { RideCard } from "./rides-list";
 
+import { CreateRideDialog } from "./rides-list";
+
 type RideFilters = {
   from: string;
   destination: string;
@@ -125,6 +127,7 @@ export default function AllRidesList() {
             <p className="bg-linear-to-r from-purple-500 to-purple-700 bg-clip-text font-heading2 text-3xl font-bold text-transparent sm:text-5xl dark:to-purple-300">
               Available rides
             </p>
+            <CreateRideDialog/>
           </div>
           <FilterBox onApply={setAppliedFilters} />
           <div className="grid w-full grid-cols-1 gap-3 md:grid-cols-2 lg:grid-cols-3">

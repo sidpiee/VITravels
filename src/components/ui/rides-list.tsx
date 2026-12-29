@@ -1,5 +1,6 @@
 "use client";
 
+import { useRouter } from "next/navigation";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import {
   ArrowRight,
@@ -96,7 +97,7 @@ export default function RidesList() {
   );
 }
 
-function CreateRideDialog() {
+export function CreateRideDialog() {
   const [open, setOpen] = useState(false);
   return (
     <Dialog open={open} onOpenChange={setOpen}>
@@ -164,6 +165,8 @@ export function RideCard({
     currentUserId && passengers.includes(currentUserId),
   );
   const isBooked = variant === "booked" || hasBooked;
+  const router = useRouter();
+  const canOpen = isCreator || isBooked;
   const queryClient = useQueryClient();
   const occupiedSeats = passengers.length;
   const totalSeats = availableSeats + occupiedSeats;
@@ -246,7 +249,23 @@ export function RideCard({
     },
   });
   return (
-    <Card className="group relative w-full max-w-md gap-0 overflow-hidden rounded-3xl border border-border bg-card p-2 text-card-foreground shadow-2xl shadow-ride-accent/20 backdrop-blur-xl">
+    <Card
+      className={cn(
+        "group relative w-full max-w-md gap-0 overflow-hidden rounded-3xl border border-border bg-card p-2 text-card-foreground shadow-2xl shadow-ride-accent/20 backdrop-blur-xl",
+        canOpen && "cursor-pointer",
+      )}
+      tabIndex={canOpen ? 0 : undefined}
+      onClick={(e) => {
+        const target = e.target as HTMLElement;
+        if (!canOpen || !e.currentTarget.contains(target) || target.closest("button, a")) return;
+        router.push(`/rides/${_id}`);
+      }}
+      onKeyDown={(e) => {
+        if (canOpen && e.key === "Enter" && e.target === e.currentTarget) {
+          router.push(`/rides/${_id}`);
+        }
+      }}
+    >
       <div className="relative overflow-hidden rounded-3xl border-b border-ride-accent-foreground/20 bg-linear-to-br from-ride-gradient-from via-ride-gradient-via to-ride-gradient-to px-6 pb-6 pt-5">
         <div className="absolute -right-12 -top-18 size-48 rounded-full bg-ride-accent-foreground/20 blur-3xl" />
         <div className="absolute -bottom-24 left-1/3 size-40 rounded-full bg-ride-gradient-from/25 blur-3xl" />
