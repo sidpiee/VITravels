@@ -4,7 +4,7 @@ import { useQuery } from "@tanstack/react-query";
 import Link from "next/link";
 
 import type { Booking } from "@/types/booking";
-import type { ride } from "@/types/ride";
+import { type ride, rideLabel } from "@/types/ride";
 
 type MyRidesResponse = {
   rides: ride[];
@@ -104,7 +104,7 @@ function GroupBox({ ride }: { ride: ride }) {
   return (
     <Link
       href={`/chat/${ride._id}`}
-      aria-label={`Open chat for ${ride.from} to ${ride.destination}`}
+      aria-label={`Open chat for ${rideLabel(ride.from)} to ${rideLabel(ride.destination)}`}
       className="block"
     >
       <article
@@ -113,7 +113,7 @@ function GroupBox({ ride }: { ride: ride }) {
       >
         <div className="flex items-center justify-between gap-4">
           <p className="min-w-0 truncate font-semibold tracking-tight text-foreground">
-            {ride.from} - {ride.destination}
+            {rideLabel(ride.from)} - {rideLabel(ride.destination)}
           </p>
           <p className="shrink-0 rounded-full bg-muted px-2.5 py-1 text-xs font-medium text-muted-foreground">
             {ride.passengers.length + 1} members

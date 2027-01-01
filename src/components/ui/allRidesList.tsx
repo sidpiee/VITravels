@@ -6,22 +6,13 @@ import {
   CalendarDays,
   IndianRupee,
   type LucideIcon,
-  MapPin,
   SlidersHorizontal,
   Users,
 } from "lucide-react";
 import { useState } from "react";
-
+import { PlaceAutocomplete } from "@/components/ride/place-autocomplete";
 import { Button } from "@/components/ui/button";
 import { Calendar } from "@/components/ui/calendar";
-import {
-  Combobox,
-  ComboboxContent,
-  ComboboxEmpty,
-  ComboboxInput,
-  ComboboxItem,
-  ComboboxList,
-} from "@/components/ui/combobox";
 import { Input } from "@/components/ui/input";
 import {
   Popover,
@@ -29,14 +20,13 @@ import {
   PopoverTrigger,
 } from "@/components/ui/popover";
 import { cn } from "@/lib/utils";
-import type { ride } from "@/types/ride";
-import { RideCard } from "./rides-list";
-
-import { CreateRideDialog } from "./rides-list";
+import type { RidePlace, ride } from "@/types/ride";
+import { CreateRideDialog, RideCard } from "./rides-list";
 
 type RideFilters = {
-  from: string;
-  destination: string;
+  from: RidePlace;
+  destination: RidePlace;
+  radiusKm: string;
   date?: Date;
   availableSeats: string;
   minPrice: string;
@@ -44,6 +34,7 @@ type RideFilters = {
 };
 
 const emptyFilters: RideFilters = {
+  radiusKm: "5",
   from: "",
   destination: "",
   date: undefined,
@@ -61,12 +52,18 @@ export default function AllRidesList() {
     queryFn: async () => {
       const params = new URLSearchParams();
 
-      if (appliedFilters.from) {
-        params.set("from", appliedFilters.from);
-      }
-
-      if (appliedFilters.destination) {
-        params.set("destination", appliedFilters.destination);
+      const { from, destination, radiusKm } = appliedFilters;
+      const nearby =
+        typeof from !== "string" || typeof destination !== "string";
+      if (nearby) params.set("radiusKm", radiusKm);
+      for (const [prefix, place] of [
+        ["from", from],
+        ["to", destination],
+      ] as const) {
+        if (typeof place === "string" || !place.location) continue;
+        const [lng, lat] = place.location.coordinates;
+        params.set(`${prefix}Lng`, String(lng));
+        params.set(`${prefix}Lat`, String(lat));
       }
 
       if (appliedFilters.date) {
@@ -87,7 +84,7 @@ export default function AllRidesList() {
 
       const queryString = params.toString();
       const res = await fetch(
-        `${process.env.NEXT_PUBLIC_BACKEND_API}/api/rides${queryString ? `?${queryString}` : ""}`,
+        `${process.env.NEXT_PUBLIC_BACKEND_API}/api/rides${nearby ? "/search" : ""}${queryString ? `?${queryString}` : ""}`,
         {
           credentials: "include",
         },
@@ -103,40 +100,28 @@ export default function AllRidesList() {
   const isEmptyState = allRidesQuery.isSuccess && rides.length === 0;
 
   return (
-    <div
-      className={cn(
-        "relative z-10 w-full",
-        isEmptyState
-          ? "flex min-h-screen flex-col items-center justify-center gap-5 pb-10 px-6"
-          : "mt-20 flex flex-col items-start gap-6 px-6 pb-10 pt-8",
+    <div className="relative z-10 mt-20 flex w-full flex-col items-start gap-6 px-6 pb-10 pt-8">
+      <div className="flex w-full items-center justify-between pr-0 sm:pr-10">
+        <p className="bg-linear-to-r from-purple-500 to-purple-700 bg-clip-text font-heading2 text-3xl font-bold text-transparent sm:text-5xl dark:to-purple-300">
+          Available rides
+        </p>
+        <CreateRideDialog />
+      </div>
+      <FilterBox onApply={setAppliedFilters} />
+      {isEmptyState && (
+        <output>
+          No rides found. Try a wider radius or clear your filters.
+        </output>
       )}
-    >
-      {isEmptyState ? (
-        <>
-          <FilterBox onApply={setAppliedFilters} />
-          <h1 className="font-heading2 text-3xl font-semibold">
-            No rides available{"  "}
-            <span className="bg-linear-to-b from-purple-300 to-purple-700 bg-clip-text text-transparent">
-              right now!
-            </span>
-          </h1>
-        </>
-      ) : (
-        <>
-          <div className="flex w-full items-center justify-between pr-0 sm:pr-10">
-            <p className="bg-linear-to-r from-purple-500 to-purple-700 bg-clip-text font-heading2 text-3xl font-bold text-transparent sm:text-5xl dark:to-purple-300">
-              Available rides
-            </p>
-            <CreateRideDialog/>
-          </div>
-          <FilterBox onApply={setAppliedFilters} />
-          <div className="grid w-full grid-cols-1 gap-3 md:grid-cols-2 lg:grid-cols-3">
-            {rides.map((thisRide) => (
-              <RideCard variant="available" {...thisRide} key={thisRide._id} />
-            ))}
-          </div>
-        </>
+      {allRidesQuery.isError && (
+        <p role="alert">{allRidesQuery.error.message}</p>
       )}
+      {allRidesQuery.isPending && <output>Finding rides…</output>}
+      <div className="grid w-full grid-cols-1 gap-3 md:grid-cols-2 lg:grid-cols-3">
+        {rides.map((thisRide) => (
+          <RideCard variant="available" {...thisRide} key={thisRide._id} />
+        ))}
+      </div>
     </div>
   );
 }
@@ -146,22 +131,12 @@ type FilterBoxProps = {
 };
 
 function FilterBox({ onApply }: FilterBoxProps) {
-  const locations = [
-    "VIT",
-    "Bhopal",
-    "Bhopal Junction",
-    "Bhopal Airport",
-    "Sehore",
-    "Rkmp",
-    "Astha",
-    "Nadra",
-    "Lal Ghati",
-    "Indore",
-    "Indore Airport",
-    "Sant Hirdaram",
-  ];
+  const [resetId, setResetId] = useState(0);
   const [draftFilters, setDraftFilters] = useState<RideFilters>(emptyFilters);
 
+  const incomplete = [draftFilters.from, draftFilters.destination].some(
+    (place) => typeof place === "string" && place !== "",
+  );
   function updateDraft<K extends keyof RideFilters>(
     key: K,
     value: RideFilters[K],
@@ -190,25 +165,37 @@ function FilterBox({ onApply }: FilterBoxProps) {
         </div>
       </div>
 
-      <div className="flex w-full flex-wrap items-center gap-2">
-        <LocationCombobox
-          label="From"
-          placeholder="Choose origin"
-          icon={MapPin}
-          items={locations}
+      <div
+        className="mb-3 grid items-start gap-3 sm:grid-cols-2 lg:grid-cols-[1fr_1fr_auto]"
+        key={resetId}
+      >
+        <PlaceAutocomplete
+          device
+          label="Pickup"
           value={draftFilters.from}
           onChange={(value) => updateDraft("from", value)}
         />
-
-        <LocationCombobox
+        <PlaceAutocomplete
           label="Destination"
-          placeholder="Choose destination"
-          icon={MapPin}
-          items={locations}
           value={draftFilters.destination}
           onChange={(value) => updateDraft("destination", value)}
         />
-
+        <label className="grid gap-1 text-xs font-medium">
+          Radius per location
+          <select
+            className="h-9 rounded-lg border bg-background px-3 text-sm"
+            value={draftFilters.radiusKm}
+            onChange={(e) => updateDraft("radiusKm", e.target.value)}
+          >
+            {[2, 5, 10, 20, 40].map((km) => (
+              <option key={km} value={km}>
+                {km} km
+              </option>
+            ))}
+          </select>
+        </label>
+      </div>
+      <div className="flex w-full flex-wrap items-center gap-2">
         <FilterField label="Date" icon={CalendarDays}>
           <Popover>
             <PopoverTrigger asChild>
@@ -278,57 +265,30 @@ function FilterBox({ onApply }: FilterBoxProps) {
 
         <Button
           type="button"
+          disabled={incomplete}
           onClick={() => onApply(draftFilters)}
           className="h-9 min-h-0 rounded-xl px-4"
         >
           Apply filters
         </Button>
+        <Button
+          type="button"
+          variant="ghost"
+          onClick={() => {
+            setDraftFilters(emptyFilters);
+            onApply(emptyFilters);
+            setResetId((id) => id + 1);
+          }}
+        >
+          Clear filters
+        </Button>
       </div>
+      {incomplete && (
+        <p className="mt-2 text-xs text-muted-foreground">
+          Select a suggestion or clear the unfinished location.
+        </p>
+      )}
     </section>
-  );
-}
-
-type LocationComboboxProps = {
-  label: string;
-  placeholder: string;
-  icon: LucideIcon;
-  items: string[];
-  value: string;
-  onChange: (value: string) => void;
-};
-
-function LocationCombobox({
-  label,
-  placeholder,
-  icon: Icon,
-  items,
-  value,
-  onChange,
-}: LocationComboboxProps) {
-  return (
-    <FilterField label={label} icon={Icon} className="focus-within:ring-0">
-      <Combobox
-        items={items}
-        value={value || null}
-        onValueChange={(nextValue) => onChange(nextValue ?? "")}
-      >
-        <ComboboxInput
-          placeholder={placeholder}
-          aria-label={label}
-          className="h-7 w-full border-0 bg-transparent shadow-none focus-within:ring-0 has-[[data-slot=input-group-control]:focus-visible]:ring-0 [&>input]:bg-transparent [&>input]:px-0 sm:w-auto"
-        />
-        <ComboboxContent>
-          <ComboboxEmpty>No locations found.</ComboboxEmpty>
-          <ComboboxList>
-            {(item) => (
-              <ComboboxItem key={item} value={item}>
-                {item}
-              </ComboboxItem>
-            )}
-          </ComboboxList>
-        </ComboboxContent>
-      </Combobox>
-    </FilterField>
   );
 }
 

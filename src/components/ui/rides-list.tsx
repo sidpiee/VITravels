@@ -1,6 +1,5 @@
 "use client";
 
-import { useRouter } from "next/navigation";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import {
   ArrowRight,
@@ -11,6 +10,7 @@ import {
   Plus,
   Users,
 } from "lucide-react";
+import { useRouter } from "next/navigation";
 import { useState } from "react";
 import { toast } from "sonner";
 
@@ -23,7 +23,7 @@ import {
 } from "@/components/ui/dialog";
 import { useCurrentUser } from "@/hooks/use-current-user";
 import { cn } from "@/lib/utils";
-import type { ride } from "@/types/ride";
+import { type ride, rideLabel } from "@/types/ride";
 import { Button } from "./button";
 import { Card } from "./card";
 import { CreateRideForm } from "./createRideForm";
@@ -134,6 +134,10 @@ function formatRideDate(value: string) {
     month: "short",
     timeZone: "UTC",
   }).format(date);
+}
+
+function distance(km: number) {
+  return km < 1 ? `${Math.round(km * 1000)} m` : `${km.toFixed(1)} km`;
 }
 
 export function RideCard({
@@ -257,7 +261,12 @@ export function RideCard({
       tabIndex={canOpen ? 0 : undefined}
       onClick={(e) => {
         const target = e.target as HTMLElement;
-        if (!canOpen || !e.currentTarget.contains(target) || target.closest("button, a")) return;
+        if (
+          !canOpen ||
+          !e.currentTarget.contains(target) ||
+          target.closest("button, a")
+        )
+          return;
         router.push(`/rides/${_id}`);
       }}
       onKeyDown={(e) => {
@@ -302,7 +311,7 @@ export function RideCard({
               From
             </p>
             <h2 className="mt-1 truncate font-heading2 text-2xl font-semibold tracking-tight text-ride-accent-foreground">
-              {from}
+              {rideLabel(from)}
             </h2>
           </div>
 
@@ -317,13 +326,24 @@ export function RideCard({
               To
             </p>
             <h2 className="mt-1 truncate font-heading2 text-2xl font-semibold tracking-tight text-ride-accent-foreground">
-              {destination}
+              {rideLabel(destination)}
             </h2>
           </div>
         </div>
       </div>
 
       <div className="space-y-5 px-6 py-5">
+        {(rideData.startKm != null || rideData.endKm != null) && (
+          <div className="space-y-1 text-xs text-muted-foreground">
+            {rideData.startKm != null && (
+              <p>{distance(rideData.startKm)} from your pickup</p>
+            )}
+            {rideData.endKm != null && (
+              <p>{distance(rideData.endKm)} from your destination</p>
+            )}
+            <p className="text-[11px]">Straight-line distances</p>
+          </div>
+        )}
         <div className="grid grid-cols-2 gap-3">
           <div className="rounded-2xl border border-border bg-muted/40 p-3">
             <div className="flex items-center gap-2 text-xs text-muted-foreground">

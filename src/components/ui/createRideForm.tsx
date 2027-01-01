@@ -10,21 +10,14 @@ import {
   MapPinHouse,
   UserRound,
 } from "lucide-react";
-import { useRef, useState } from "react";
-import { Controller, useForm } from "react-hook-form";
+import { useState } from "react";
+import { Controller, useForm, useWatch } from "react-hook-form";
 import { toast } from "sonner";
 import * as z from "zod";
-
+import { PlaceAutocomplete } from "@/components/ride/place-autocomplete";
+import { RideMap } from "@/components/ride/ride-map";
 import { Button } from "@/components/ui/button";
 import { Card, CardContent, CardFooter } from "@/components/ui/card";
-import {
-  Combobox,
-  ComboboxContent,
-  ComboboxEmpty,
-  ComboboxInput,
-  ComboboxItem,
-  ComboboxList,
-} from "@/components/ui/combobox";
 import {
   Field,
   FieldError,
@@ -37,74 +30,85 @@ import {
   PopoverContent,
   PopoverTrigger,
 } from "@/components/ui/popover";
-import type { ride } from "@/types/ride";
+import type { RidePlace, ride } from "@/types/ride";
 
 import { Calendar } from "./calendar";
 
 const timePattern = /^([01]\d|2[0-3]):([0-5]\d)$/;
-const locations = [
-  "VIT",
-  "Bhopal",
-  "Bhopal Junction",
-  "Bhopal Airport",
-  "Sehore",
-  "Rkmp",
-  "Astha",
-  "Nadra",
-  "Lal Ghati",
-  "Indore",
-  "Indore Airport",
-  "Sant Hirdaram",
-] as const;
-type Location = (typeof locations)[number];
-
-const locationField = (message: string) =>
-  z
-    .string()
-    .trim()
-    .min(2, message)
-    .max(100, message)
-    .refine(
-      (value) => locations.includes(value as Location),
-      "Select a location from the list.",
+const locationField = (message: string, original: RidePlace) =>
+  z.custom<RidePlace>((value) => {
+    if (typeof value === "string")
+      return value.length > 0 && value === original;
+    const place = value as Partial<Exclude<RidePlace, string>> | null;
+    return Boolean(
+      place?.placeId &&
+        place.label &&
+        (place.location?.coordinates.length === 2 ||
+          (typeof original !== "string" &&
+            original.placeId === place.placeId &&
+            !original.location)),
     );
+  }, message);
 
-const formSchema = z
-  .object({
-    from: locationField("Select a starting location from the list."),
-    to: locationField("Select a destination from the list."),
-    availableSeats: z
-      .number({ error: "Enter the number of available seats." })
-      .min(1, "At least 1 seat is required.")
-      .max(8, "A maximum of 8 seats is allowed.")
-      .refine(Number.isInteger, "Seats must be a whole number."),
-    rideDate: z.date({ error: "Select a ride date." }),
-    rideTime: z
-      .string()
-      .regex(timePattern, "Use 24-hour time in HH:mm format.")
-      .refine(
-        (value) =>
-          !timePattern.test(value) || Number(value.slice(3)) % 15 === 0,
-        "Choose a time in 15-minute intervals.",
-      ),
-    price: z
-      .number({ error: "Enter a price." })
-      .min(1, "Price cannot be negative.")
-      .refine(Number.isInteger, "Price must be a whole number."),
-  })
-  .refine((values) => values.from.toLowerCase() !== values.to.toLowerCase(), {
-    path: ["to"],
-    message: "Starting location and destination must be different.",
-  });
+function changedPlace(next: RidePlace, previous: RidePlace) {
+  return (
+    placeKey(next) !== placeKey(previous) ||
+    (typeof next !== "string" &&
+      typeof previous !== "string" &&
+      next.coordinatesExpireAt !== previous.coordinatesExpireAt)
+  );
+}
 
-type FormValues = z.infer<typeof formSchema>;
+function placeKey(value: RidePlace) {
+  return typeof value === "string" ? value : value.placeId;
+}
+
+const formSchema = (editing: boolean, from: RidePlace, to: RidePlace) =>
+  z
+    .object({
+      from: locationField("Select a starting location from the list.", from),
+      to: locationField("Select a destination from the list.", to),
+      availableSeats: z
+        .number({ error: "Enter the number of available seats." })
+        .min(
+          editing ? 0 : 1,
+          editing
+            ? "Seats cannot be negative."
+            : "At least 1 seat is required.",
+        )
+        .max(8, "A maximum of 8 seats is allowed.")
+        .refine(Number.isInteger, "Seats must be a whole number."),
+      rideDate: z.date({ error: "Select a ride date." }),
+      rideTime: z
+        .string()
+        .regex(timePattern, "Use 24-hour time in HH:mm format.")
+        .refine(
+          (value) =>
+            !timePattern.test(value) || Number(value.slice(3)) % 15 === 0,
+          "Choose a time in 15-minute intervals.",
+        ),
+      price: z
+        .number({ error: "Enter a price." })
+        .min(1, "Price cannot be negative.")
+        .refine(Number.isInteger, "Price must be a whole number."),
+    })
+    .refine((values) => placeKey(values.from) !== placeKey(values.to), {
+      path: ["to"],
+      message: "Starting location and destination must be different.",
+    });
+
+type FormValues = z.infer<ReturnType<typeof formSchema>>;
 type CreateRidePayload = {
-  from: string;
-  destination: string;
+  from: RidePlace;
+  destination: RidePlace;
   date: string;
   time: string;
   availableSeats: number;
   price: number;
+};
+
+type RidePatch = Partial<CreateRidePayload> & {
+  expectedAvailableSeats?: number;
 };
 
 function formatTimeInput(value: string) {
@@ -123,20 +127,25 @@ type CreateRideFormProps = {
 export function CreateRideForm({ ride, onSuccess }: CreateRideFormProps) {
   const queryClient = useQueryClient();
   const isEditing = Boolean(ride?._id);
-  const initialValues = {
+  // Keep the original snapshot even when a background refetch updates the ride.
+  const [initialValues] = useState(() => ({
     from: ride?.from ?? "",
     to: ride?.destination ?? "",
     availableSeats: ride?.availableSeats,
     rideDate: ride?.date ? new Date(ride.date) : undefined,
     rideTime: ride?.time ?? "",
     price: ride?.price,
-  };
-  const [fromInputValue, setFromInputValue] = useState(initialValues.from);
-  const [toInputValue, setToInputValue] = useState(initialValues.to);
-  const comboboxContainerRef = useRef<HTMLFormElement>(null);
+  }));
+  const [resetId, setResetId] = useState(0);
   const form = useForm<FormValues>({
-    resolver: zodResolver(formSchema),
+    resolver: zodResolver(
+      formSchema(isEditing, initialValues.from, initialValues.to),
+    ),
     defaultValues: initialValues,
+  });
+  const [origin, destination] = useWatch({
+    control: form.control,
+    name: ["from", "to"],
   });
   const createRideMutation = useMutation({
     mutationFn: async (ride: CreateRidePayload) => {
@@ -161,6 +170,7 @@ export function CreateRideForm({ ride, onSuccess }: CreateRideFormProps) {
       queryClient.invalidateQueries({
         queryKey: ["my-rides"],
       });
+      queryClient.invalidateQueries({ queryKey: ["all-rides"] });
       toast.message("ride created successfully!");
       onSuccess?.();
     },
@@ -169,13 +179,7 @@ export function CreateRideForm({ ride, onSuccess }: CreateRideFormProps) {
     },
   });
   const updateRideMutation = useMutation({
-    mutationFn: async ({
-      id,
-      payload,
-    }: {
-      id: string;
-      payload: CreateRidePayload;
-    }) => {
+    mutationFn: async ({ id, payload }: { id: string; payload: RidePatch }) => {
       const res = await fetch(
         `${process.env.NEXT_PUBLIC_BACKEND_API}/api/rides/rides/${id}`,
         {
@@ -197,6 +201,7 @@ export function CreateRideForm({ ride, onSuccess }: CreateRideFormProps) {
       queryClient.invalidateQueries({
         queryKey: ["my-rides"],
       });
+      queryClient.invalidateQueries({ queryKey: ["all-rides"] });
       toast.message("ride updated successfully!");
       onSuccess?.();
     },
@@ -215,10 +220,28 @@ export function CreateRideForm({ ride, onSuccess }: CreateRideFormProps) {
     };
 
     if (isEditing && ride) {
-      updateRideMutation.mutate({
-        id: ride._id,
-        payload,
-      });
+      const patch: RidePatch = {};
+      if (changedPlace(payload.from, initialValues.from))
+        patch.from = payload.from;
+      if (changedPlace(payload.destination, initialValues.to))
+        patch.destination = payload.destination;
+      if (payload.time !== initialValues.rideTime) patch.time = payload.time;
+      if (
+        !initialValues.rideDate ||
+        payload.date !== format(initialValues.rideDate, "yyyy-MM-dd")
+      ) {
+        patch.date = payload.date;
+      }
+      if (payload.price !== initialValues.price) patch.price = payload.price;
+      if (payload.availableSeats !== initialValues.availableSeats) {
+        patch.availableSeats = payload.availableSeats;
+        patch.expectedAvailableSeats = initialValues.availableSeats;
+      }
+      if (Object.keys(patch).length === 0) {
+        onSuccess();
+        return;
+      }
+      updateRideMutation.mutate({ id: ride._id, payload: patch });
       return;
     }
 
@@ -230,7 +253,6 @@ export function CreateRideForm({ ride, onSuccess }: CreateRideFormProps) {
       <CardContent className="p-0">
         <form
           id="create-ride-form"
-          ref={comboboxContainerRef}
           onSubmit={form.handleSubmit(onSubmit)}
           className="w-full"
         >
@@ -238,132 +260,42 @@ export function CreateRideForm({ ride, onSuccess }: CreateRideFormProps) {
             <div className="grid w-full grid-cols-[auto_minmax(0,1fr)] items-center gap-4">
               <MapPinHouse className="size-8" aria-hidden="true" />
               <div className="grid min-w-0 gap-4 sm:grid-cols-2">
-                <Controller
-                  name="from"
-                  control={form.control}
-                  render={({ field, fieldState }) => (
-                    <Field
-                      data-invalid={fieldState.invalid}
-                      className="min-w-0 items-center"
-                    >
-                      <FieldLabel
-                        htmlFor="create-ride-from"
-                        className="justify-center"
+                {(["from", "to"] as const).map((name) => (
+                  <Controller
+                    key={name + resetId}
+                    name={name}
+                    control={form.control}
+                    render={({ field, fieldState }) => (
+                      <Field
+                        className="min-w-0"
+                        data-invalid={fieldState.invalid}
                       >
-                        From
-                      </FieldLabel>
-                      <Combobox
-                        items={locations}
-                        value={field.value || null}
-                        inputValue={fromInputValue}
-                        onInputValueChange={(value, details) => {
-                          setFromInputValue(value);
-                          if (
-                            details.reason === "input-change" &&
-                            value !== field.value
-                          ) {
-                            field.onChange("");
-                          }
-                        }}
-                        onValueChange={(value) => {
-                          const nextValue = value ?? "";
-                          field.onChange(nextValue);
-                          setFromInputValue(nextValue);
-                        }}
-                      >
-                        <ComboboxInput
-                          id="create-ride-from"
-                          showTrigger={false}
-                          aria-invalid={fieldState.invalid}
-                          aria-label="Starting location"
-                          placeholder="Starting location"
-                          autoComplete="off"
-                          name={field.name}
-                          onBlur={field.onBlur}
-                          ref={field.ref}
+                        <PlaceAutocomplete
+                          label={name === "from" ? "Pickup" : "Destination"}
+                          value={field.value}
+                          onChange={field.onChange}
                         />
-                        <ComboboxContent container={comboboxContainerRef}>
-                          <ComboboxEmpty>No locations found.</ComboboxEmpty>
-                          <ComboboxList>
-                            {(location) => (
-                              <ComboboxItem key={location} value={location}>
-                                {location}
-                              </ComboboxItem>
-                            )}
-                          </ComboboxList>
-                        </ComboboxContent>
-                      </Combobox>
-                      {fieldState.invalid && (
-                        <FieldError errors={[fieldState.error]} />
-                      )}
-                    </Field>
-                  )}
-                />
-
-                <Controller
-                  name="to"
-                  control={form.control}
-                  render={({ field, fieldState }) => (
-                    <Field
-                      data-invalid={fieldState.invalid}
-                      className="min-w-0 items-center"
-                    >
-                      <FieldLabel
-                        htmlFor="create-ride-to"
-                        className="justify-center"
-                      >
-                        To
-                      </FieldLabel>
-                      <Combobox
-                        items={locations}
-                        value={field.value || null}
-                        inputValue={toInputValue}
-                        onInputValueChange={(value, details) => {
-                          setToInputValue(value);
-                          if (
-                            details.reason === "input-change" &&
-                            value !== field.value
-                          ) {
-                            field.onChange("");
-                          }
-                        }}
-                        onValueChange={(value) => {
-                          const nextValue = value ?? "";
-                          field.onChange(nextValue);
-                          setToInputValue(nextValue);
-                        }}
-                      >
-                        <ComboboxInput
-                          id="create-ride-to"
-                          showTrigger={false}
-                          aria-invalid={fieldState.invalid}
-                          aria-label="Destination"
-                          placeholder="Destination"
-                          autoComplete="off"
-                          name={field.name}
-                          onBlur={field.onBlur}
-                          ref={field.ref}
-                        />
-                        <ComboboxContent container={comboboxContainerRef}>
-                          <ComboboxEmpty>No locations found.</ComboboxEmpty>
-                          <ComboboxList>
-                            {(location) => (
-                              <ComboboxItem key={location} value={location}>
-                                {location}
-                              </ComboboxItem>
-                            )}
-                          </ComboboxList>
-                        </ComboboxContent>
-                      </Combobox>
-                      {fieldState.invalid && (
-                        <FieldError errors={[fieldState.error]} />
-                      )}
-                    </Field>
-                  )}
-                />
+                        {fieldState.invalid && (
+                          <FieldError errors={[fieldState.error]} />
+                        )}
+                      </Field>
+                    )}
+                  />
+                ))}
               </div>
             </div>
-
+            {origin &&
+              destination &&
+              typeof origin !== "string" &&
+              typeof destination !== "string" &&
+              origin.placeId !== destination.placeId && (
+                <details className="space-y-2">
+                  <summary className="cursor-pointer text-sm font-medium text-ride-accent">
+                    Preview driving route
+                  </summary>
+                  <RideMap from={origin} destination={destination} />
+                </details>
+              )}
             <div className="grid w-full grid-cols-[auto_minmax(0,1fr)] items-center gap-4">
               <UserRound className="size-7" aria-hidden="true" />
               <Controller
@@ -380,7 +312,7 @@ export function CreateRideForm({ ride, onSuccess }: CreateRideFormProps) {
                     <Input
                       id="create-ride-seats"
                       type="number"
-                      min={1}
+                      min={isEditing ? 0 : 1}
                       max={8}
                       step={1}
                       inputMode="numeric"
@@ -528,8 +460,7 @@ export function CreateRideForm({ ride, onSuccess }: CreateRideFormProps) {
           variant="outline"
           onClick={() => {
             form.reset(initialValues);
-            setFromInputValue(initialValues.from);
-            setToInputValue(initialValues.to);
+            setResetId((id) => id + 1);
           }}
         >
           Reset

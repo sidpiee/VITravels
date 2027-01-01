@@ -1,5 +1,6 @@
 "use client";
 
+import { SendHorizontal } from "lucide-react";
 import { type FormEvent, useEffect, useRef, useState } from "react";
 import { io, type Socket } from "socket.io-client";
 
@@ -37,9 +38,19 @@ type ChatMessage = {
   createdAt: string;
 };
 
-export default function ChatConnectionStatus({ rideId }: { rideId: string }) {
-  const activeRideId = useRef(rideId);
-  activeRideId.current = rideId;
+export default function ChatConnectionStatus({
+  rideId,
+  heading,
+  routeLabel,
+  onIncoming,
+}: {
+  rideId: string;
+  heading?: string;
+  routeLabel?: string;
+  onIncoming?: (senderId: string) => void;
+}) {
+  const incoming = useRef(onIncoming);
+  incoming.current = onIncoming;
   const user = useCurrentUser();
   const socketRef = useRef<Socket | null>(null);
   const [connection, setConnection] = useState<ConnectionState>("connecting");
@@ -50,123 +61,179 @@ export default function ChatConnectionStatus({ rideId }: { rideId: string }) {
   const currentUserId = user.data?.user._id;
 
   useEffect(() => {
-    let cancelled = false;
+    const backendUrl = process.env.NEXT_PUBLIC_BACKEND_API;
+    const chatUrl = process.env.NEXT_PUBLIC_OUECHAT_URL;
+    let stopped = false;
     let socket: Socket | null = null;
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    let refreshing = false;
+    let retryMs = 1000;
+    let expiresAt = 0;
+    const controller = new AbortController();
 
-    async function connectToChat() {
+    setMessages([]);
+    setDraft("");
+    setError(null);
+    setIsLoadingHistory(false);
+    setConnection("connecting");
+
+    function closeSocket() {
+      socket?.removeAllListeners();
+      socket?.disconnect();
+      socket = null;
+      socketRef.current = null;
+    }
+
+    function stop(message?: string) {
+      stopped = true;
+      clearTimeout(timer);
+      controller.abort();
+      closeSocket();
+      if (message) {
+        setMessages([]);
+        setDraft("");
+        setConnection("error");
+        setIsLoadingHistory(false);
+        setError(message);
+      }
+    }
+
+    function schedule(delay: number) {
+      clearTimeout(timer);
+      timer = setTimeout(connect, delay);
+    }
+
+    async function connect() {
+      if (stopped || refreshing) return;
+      if (!backendUrl || !chatUrl) {
+        stop("Chat service is not configured.");
+        return;
+      }
+      refreshing = true;
       try {
-        const backendUrl = process.env.NEXT_PUBLIC_BACKEND_API;
-        const chatUrl = process.env.NEXT_PUBLIC_OUECHAT_URL;
-
-        if (!backendUrl || !chatUrl) {
-          throw new Error("Chat service is not configured.");
-        }
-
+        // Leave the current socket active until a fresh session is available.
         const response = await fetch(`${backendUrl}/api/chat/session`, {
           method: "POST",
           credentials: "include",
+          signal: AbortSignal.any([
+            controller.signal,
+            AbortSignal.timeout(15000),
+          ]),
         });
-
-        if (!response.ok) {
-          throw new Error("Could not create a chat session.");
+        if (stopped) return;
+        if (response.status === 401 || response.status === 403) {
+          stop("Your session has ended. Sign in again to use chat.");
+          return;
+        }
+        if (!response.ok) throw new Error("Chat session unavailable");
+        const session = await response.json();
+        if (stopped) return;
+        const remaining = Date.parse(session.expiresAt) - Date.now();
+        if (
+          typeof session.chatToken !== "string" ||
+          !Number.isFinite(remaining) ||
+          remaining <= 0
+        ) {
+          throw new Error("Invalid chat session");
+        }
+        if (currentUserId && session.userId !== currentUserId) {
+          stop("Your account changed. Reload to use chat.");
+          return;
         }
 
-        const session = (await response.json()) as { chatToken?: unknown };
-
-        if (typeof session.chatToken !== "string") {
-          throw new Error("The chat session response did not include a token.");
-        }
-
-        if (cancelled) return;
-
+        expiresAt = Date.now() + remaining;
+        closeSocket();
+        setConnection("connecting");
         const client = io(chatUrl, {
           autoConnect: false,
           auth: { chatToken: session.chatToken },
         });
-
         socket = client;
         socketRef.current = client;
         client.on("connect", () => {
           setConnection("joining");
           setError(null);
-          client.emit("join_ride", { rideId: activeRideId.current });
+          client.emit("join_ride", { rideId });
         });
-        client.on(
-          "joined_ride",
-          (event: { rideId: string; roomId: string }) => {
-            if (event.rideId !== activeRideId.current) return;
-
-            setConnection("joined");
-            setError(null);
-            setIsLoadingHistory(true);
-            client.emit("get_messages", { rideId: event.rideId });
-          },
-        );
+        client.on("joined_ride", (event: { rideId: string }) => {
+          if (event.rideId !== rideId) return;
+          setConnection("joined");
+          setError(null);
+          setIsLoadingHistory(true);
+          client.emit("get_messages", { rideId });
+        });
         client.on(
           "messages",
           (event: { rideId: string; messages: ChatMessage[] }) => {
-            if (event.rideId !== activeRideId.current) return;
-
+            if (event.rideId !== rideId) return;
             setMessages((current) => mergeMessages(current, event.messages));
             setIsLoadingHistory(false);
           },
         );
         client.on("new_message", (message: ChatMessage) => {
-          if (message.rideId !== activeRideId.current) return;
-
+          if (message.rideId !== rideId) return;
+          incoming.current?.(message.senderId);
           setMessages((current) => mergeMessages(current, [message]));
         });
+        client.on(
+          "chat_access_revoked",
+          (event: { rideId: string; message: string }) => {
+            if (event.rideId === rideId) stop(event.message);
+          },
+        );
         client.on("chat_error", (event: { message: string }) => {
+          if (event.message === "Chat token expired") {
+            schedule(0);
+            return;
+          }
           setConnection((current) =>
             current === "joining" ? "error" : current,
           );
           setError(event.message);
           setIsLoadingHistory(false);
         });
-        client.on("disconnect", () => {
+        client.on("disconnect", (reason) => {
           setConnection("disconnected");
           setIsLoadingHistory(false);
+          // Socket.IO won't automatically reconnect on a server disconnect.
+          if (reason === "io server disconnect")
+            schedule(Date.now() >= expiresAt ? 0 : 5000);
         });
         client.on("connect_error", (cause: Error) => {
           setConnection("error");
           setError(cause.message || "Could not connect to chat.");
+          setIsLoadingHistory(false);
         });
-
         client.connect();
-      } catch (cause) {
-        if (cancelled) return;
-
-        setConnection("error");
-        setError(
-          cause instanceof Error ? cause.message : "Could not connect to chat.",
-        );
+        retryMs = 1000;
+        schedule(remaining - Math.min(30000, remaining / 5));
+      } catch {
+        if (stopped) return;
+        if (!socket?.connected) {
+          setConnection("disconnected");
+          setError("Chat unavailable. Retrying…");
+        }
+        schedule(retryMs);
+        retryMs = Math.min(retryMs * 2, 15000);
+      } finally {
+        refreshing = false;
       }
     }
 
-    void connectToChat();
-
+    function resume() {
+      if (
+        document.visibilityState === "visible" &&
+        Date.now() >= expiresAt - 30000
+      )
+        void connect();
+    }
+    document.addEventListener("visibilitychange", resume);
+    void connect();
     return () => {
-      cancelled = true;
-      socket?.disconnect();
-      if (socketRef.current === socket) {
-        socketRef.current = null;
-      }
+      document.removeEventListener("visibilitychange", resume);
+      stop();
     };
-  }, []);
-
-  useEffect(() => {
-    setMessages([]);
-    setDraft("");
-    setError(null);
-    setIsLoadingHistory(false);
-
-    const client = socketRef.current;
-    if (!client?.connected) return;
-
-    setConnection("joining");
-    setError(null);
-    client.emit("join_ride", { rideId });
-  }, [rideId]);
+  }, [rideId, currentUserId]);
 
   function sendMessage(event: FormEvent<HTMLFormElement>) {
     event.preventDefault();
@@ -189,22 +256,64 @@ export default function ChatConnectionStatus({ rideId }: { rideId: string }) {
   }[connection];
 
   return (
-    <section className="flex h-full min-h-0 w-full flex-1 flex-col gap-4">
-      <div className="flex flex-wrap items-center justify-between gap-2">
-        <p className="text-muted-foreground">Selected ride: {rideId}</p>
+    <section
+      className={`flex h-full min-h-0 w-full flex-1 flex-col ${routeLabel ? "min-w-0 gap-0" : "gap-4"}`}
+    >
+      {routeLabel && (
+        <header className="flex shrink-0 items-center justify-between gap-1 border-b border-border px-3 py-4 lg:gap-3 lg:px-5">
+          <div className="min-w-0">
+            <h2 className="font-heading2 text-base font-semibold lg:text-xl">
+              Ride Chat
+            </h2>
+            <p
+              className="mt-0.5 truncate text-xs text-muted-foreground"
+              title={routeLabel}
+            >
+              {routeLabel}
+            </p>
+          </div>
+          <output className="flex shrink-0 items-center gap-1.5 text-xs text-muted-foreground">
+            <span
+              className={`size-2 rounded-full ${connection === "joined" ? "bg-emerald-500" : "bg-muted-foreground"}`}
+            />
+            {connection === "joined"
+              ? "Connected"
+              : connection === "error"
+                ? "Offline"
+                : connection === "disconnected"
+                  ? "Disconnected"
+                  : "Connecting"}
+          </output>
+        </header>
+      )}
+      <div
+        className={`flex-wrap items-center justify-between gap-2 ${routeLabel ? "hidden" : "flex"}`}
+      >
+        {heading ? (
+          <h2 className="font-heading2 text-xl font-semibold">{heading}</h2>
+        ) : (
+          <p className="text-muted-foreground">Selected ride: {rideId}</p>
+        )}
         <output className="text-sm text-muted-foreground">{statusText}</output>
       </div>
 
       {error && (
-        <p role="alert" className="text-sm text-destructive">
+        <p
+          role="alert"
+          className={`text-sm text-destructive ${routeLabel ? "px-5 pt-3" : ""}`}
+        >
           {error}
         </p>
       )}
 
       <MessageScrollerProvider autoScroll defaultScrollPosition="end">
-        <MessageScroller className="min-h-0 flex-1 rounded-2xl border border-border/60 bg-background/60">
+        <MessageScroller
+          className={`min-h-0 flex-1 ${routeLabel ? "rounded-none border-0 bg-transparent" : "rounded-2xl border border-border/60 bg-background/60"}`}
+        >
           <MessageScrollerViewport aria-label="Live ride messages">
-            <MessageScrollerContent className="gap-3 p-4">
+            <MessageScrollerContent
+              className={routeLabel ? "gap-1 p-2 lg:p-5" : "gap-3 p-4"}
+            >
               {messages.length === 0 ? (
                 <MessageScrollerItem className="my-auto flex w-full justify-center">
                   <p className="max-w-sm text-center text-sm text-muted-foreground">
@@ -223,6 +332,10 @@ export default function ChatConnectionStatus({ rideId }: { rideId: string }) {
                       new Date(previousMessage.createdAt),
                       new Date(message.createdAt),
                     );
+                  const next = messages[index + 1];
+                  const startsGroup =
+                    showDateHeading || !sameGroup(previousMessage, message);
+                  const endsGroup = !sameGroup(message, next);
                   const isOwnMessage = currentUserId === message.senderId;
                   const senderName =
                     (isOwnMessage ? "You" : undefined) ||
@@ -233,7 +346,11 @@ export default function ChatConnectionStatus({ rideId }: { rideId: string }) {
                     <MessageScrollerItem
                       key={message.id}
                       messageId={message.id}
-                      className="w-full"
+                      className={
+                        routeLabel && startsGroup && index > 0
+                          ? "w-full pt-3"
+                          : "w-full"
+                      }
                     >
                       {showDateHeading && dateLabel && (
                         <p className="mb-3 text-center text-xs font-medium text-muted-foreground">
@@ -241,16 +358,24 @@ export default function ChatConnectionStatus({ rideId }: { rideId: string }) {
                         </p>
                       )}
                       <Message align={isOwnMessage ? "end" : "start"}>
+                        {routeLabel && !isOwnMessage && (
+                          <span
+                            aria-hidden="true"
+                            className={`size-7 lg:size-9 shrink-0 place-items-center rounded-full bg-violet-100 font-medium text-violet-900 grid dark:bg-violet-300/15 dark:text-violet-100 ${startsGroup ? "" : "invisible"}`}
+                          >
+                            {senderName?.charAt(0).toUpperCase() || "?"}
+                          </span>
+                        )}
                         <MessageContent
-                          className={`w-fit max-w-[85%] gap-1 rounded-2xl px-4 py-2.5 ${
-                            isOwnMessage
-                              ? "self-end bg-linear-to-r from-purple-700 via-purple-800 to-violet-800 text-white dark:from-purple-600 dark:via-purple-700 dark:to-violet-700"
-                              : "self-start bg-muted text-foreground"
-                          }`}
+                          className={
+                            routeLabel
+                              ? `w-fit min-w-0 max-w-[min(70%,440px)] gap-1 bg-transparent p-0 text-foreground ${isOwnMessage ? "self-end" : "self-start"}`
+                              : `w-fit max-w-[85%] gap-1 rounded-2xl px-4 py-2.5 ${isOwnMessage ? "self-end bg-linear-to-r from-purple-700 via-purple-800 to-violet-800 text-white dark:from-purple-600 dark:via-purple-700 dark:to-violet-700" : "self-start bg-muted text-foreground"}`
+                          }
                         >
                           {senderName && (
                             <MessageHeader
-                              className={`px-0 font-semibold ${
+                              className={`px-0 font-semibold ${routeLabel && (isOwnMessage || !startsGroup) ? "hidden" : ""} ${
                                 isOwnMessage
                                   ? "text-white"
                                   : "text-muted-foreground"
@@ -259,12 +384,19 @@ export default function ChatConnectionStatus({ rideId }: { rideId: string }) {
                               {senderName}
                             </MessageHeader>
                           )}
-                          <p className="whitespace-pre-wrap break-words text-sm">
+                          <p
+                            title={
+                              routeLabel
+                                ? formatMessageTime(message.createdAt)
+                                : undefined
+                            }
+                            className={`whitespace-pre-wrap break-words text-sm ${routeLabel ? "max-w-full rounded-2xl px-4 py-2.5 wrap-anywhere" : ""} ${routeLabel && isOwnMessage ? "self-end rounded-br-md bg-purple-700 text-white dark:bg-purple-800" : routeLabel ? "self-start rounded-bl-md bg-muted" : ""}`}
+                          >
                             {message.text}
                           </p>
                           <MessageFooter
-                            className={`px-0 ${
-                              isOwnMessage
+                            className={`px-0 ${routeLabel ? "text-[11px] text-muted-foreground" : ""} ${routeLabel && !endsGroup ? "hidden" : ""} ${
+                              isOwnMessage && !routeLabel
                                 ? "text-white"
                                 : "text-muted-foreground"
                             }`}
@@ -285,11 +417,14 @@ export default function ChatConnectionStatus({ rideId }: { rideId: string }) {
         </MessageScroller>
       </MessageScrollerProvider>
 
-      <form onSubmit={sendMessage} className="flex w-full items-center gap-2">
+      <form
+        onSubmit={sendMessage}
+        className={`flex items-center gap-2 ${routeLabel ? "mx-2 mb-2 lg:mx-5 lg:mb-5 w-auto rounded-2xl border border-border bg-muted/70 p-2 focus-within:ring-1 focus-within:ring-ride-accent" : "w-full"}`}
+      >
         <Input
           aria-label="Message"
           autoComplete="off"
-          className="min-w-0 flex-1"
+          className={`min-w-0 flex-1 ${routeLabel ? "border-none bg-transparent shadow-none focus-visible:ring-0 dark:bg-transparent" : ""}`}
           disabled={connection !== "joined"}
           maxLength={1000}
           onChange={(event) => setDraft(event.target.value)}
@@ -302,12 +437,28 @@ export default function ChatConnectionStatus({ rideId }: { rideId: string }) {
         />
         <Button
           type="submit"
+          aria-label="Send"
+          className={
+            routeLabel
+              ? "size-9 rounded-xl bg-linear-to-br from-ride-gradient-via to-ride-gradient-to p-0 text-ride-accent-foreground"
+              : undefined
+          }
           disabled={connection !== "joined" || !draft.trim()}
         >
-          Send
+          <span className={routeLabel ? "hidden" : undefined}>Send</span>
+          {routeLabel && <SendHorizontal className="size-4" />}
         </Button>
       </form>
     </section>
+  );
+}
+
+function sameGroup(a: ChatMessage | undefined, b: ChatMessage | undefined) {
+  if (!a || !b || a.senderId !== b.senderId) return false;
+  const first = new Date(a.createdAt);
+  const last = new Date(b.createdAt);
+  return (
+    isSameLocalDate(first, last) && last.getTime() - first.getTime() < 5 * 60000
   );
 }
 
